@@ -268,6 +268,37 @@ describe("update-cli install target detection", () => {
 		},
 	);
 
+	it("distinguishes Bun globals from mise tools sharing the same bin directory", async () => {
+		const dir = await makeTempDir();
+		const bin = path.join(dir, "bin");
+		const windows = process.platform === "win32";
+		const launcher = path.join(bin, windows ? "omp.exe" : "omp");
+		const marker = path.join(bin, "omp.bunx");
+		if (windows) {
+			await Bun.write(launcher, "shim");
+			await Bun.write(marker, "package");
+		} else {
+			const cli = path.join(dir, "install/global/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js");
+			await Bun.write(cli, "package");
+			await linkAlias(launcher, cli, true);
+		}
+		const options = { allowPackageManagers: true, miseTool: "bun" };
+
+		expect(updateCli.resolveUpdateTargetFromPath(launcher, bin, options)).toEqual({ method: "bun", path: launcher });
+		expect(updateCli.resolveUpdateTargetFromPath(launcher, bin, { ...options, allowPackageManagers: false })).toEqual(
+			{
+				method: "binary",
+				path: launcher,
+				replacesSymlink: !windows,
+				validateExistingTarget: false,
+			},
+		);
+
+		await fs.unlink(windows ? marker : launcher);
+		await Bun.write(launcher, "standalone");
+		expect(updateCli.resolveUpdateTargetFromPath(launcher, bin, options)).toEqual({ method: "mise", tool: "bun" });
+	});
+
 	it.skipIf(process.platform === "win32").each([
 		[
 			"a shared shebang dispatcher",

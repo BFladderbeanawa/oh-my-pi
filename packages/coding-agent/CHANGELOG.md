@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `omp update` and automatic updates upgrading Node instead of omp for global npm installs under mise, including through mise shims ([#23993](https://github.com/can1357/oh-my-pi/issues/23993)).
+
 ## [19.8.11] - 2026-12-23
 
 ### Added

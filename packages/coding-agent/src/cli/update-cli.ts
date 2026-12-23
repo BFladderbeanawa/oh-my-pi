@@ -273,17 +273,23 @@ async function getMiseBinDirs(tool: string): Promise<string[]> {
 	}
 }
 
+/** A mise shim links to mise itself. Only `mise which` identifies the launcher it runs. */
+async function resolveMiseShim(ompPath: string): Promise<string | undefined> {
+	if (!$which("mise") || !isPathInDirectory(ompPath, path.join(getMiseDataDir(), "shims"))) return undefined;
+	const which = await $`mise which ${APP_NAME}`.quiet().nothrow();
+	return (which.exitCode === 0 && which.text().trim()) || ompPath;
+}
+
 /**
  * Name of the mise tool that owns the `omp` launcher at `ompPath`, or
  * `undefined` when mise does not own it. omp can be configured under any tool
  * name (the `oh-my-pi` registry shorthand, `github:`, `npm:`, an alias), so the
  * name comes from mise rather than a fixed list.
  */
-async function getMiseTool(ompPath: string): Promise<string | undefined> {
-	if (!$which("mise")) return undefined;
-	const dataDir = getMiseDataDir();
-	const isShim = isPathInDirectory(ompPath, path.join(dataDir, "shims"));
-	if (!isShim && !isPathInDirectory(ompPath, getMiseInstallsDir(dataDir))) return undefined;
+async function getMiseTool(ompPath: string, isShim: boolean): Promise<string | undefined> {
+	if (!isShim && (!$which("mise") || !isPathInDirectory(ompPath, getMiseInstallsDir(getMiseDataDir())))) {
+		return undefined;
+	}
 	const which = await $`mise which ${APP_NAME} --plugin`.quiet().nothrow();
 	const active = which.exitCode === 0 ? which.text().trim() : "";
 	if (isShim) return active || MISE_TOOL;
@@ -434,14 +440,6 @@ export interface UpdateMethodResolutionOptions {
 	 * bun-managed rather than a standalone binary that took the launcher over.
 	 */
 	bunShimMarker?: boolean;
-	/**
-	 * Whether package-manager routing (bun/npm) is permitted. Binary-only
-	 * releases pass `false`: a manager launcher then resolves to `"binary"` and
-	 * is taken over in place rather than reinstalled through its manager. Defaults
-	 * to `true` in {@link resolveUpdateMethod} so callers that only classify need
-	 * not set it.
-	 */
-	allowPackageManagers?: boolean;
 }
 
 type UpdateTarget =
@@ -458,7 +456,6 @@ function resolveUpdateMethod(
 	options: UpdateMethodResolutionOptions = {},
 ): UpdateMethod {
 	const {
-		allowPackageManagers = true,
 		bunGlobalDir,
 		bunShimMarker = false,
 		homebrewPrefix,
@@ -491,7 +488,6 @@ function resolveUpdateMethod(
 		globalBinDir: bunBinDir,
 	});
 	if (
-		allowPackageManagers &&
 		bunBinDir &&
 		isPathInDirectory(ompPath, bunBinDir) &&
 		!isStandaloneRegularFile &&
@@ -501,7 +497,6 @@ function resolveUpdateMethod(
 	}
 	const npmNodeModulesDir = resolveNpmGlobalNodeModulesDir(npmBinDir);
 	if (
-		allowPackageManagers &&
 		npmBinDir &&
 		isPathInDirectory(ompPath, npmBinDir) &&
 		!isStandaloneRegularFile &&
@@ -527,11 +522,10 @@ export function resolveUpdateTargetFromPath(
 	bunBinDir: string | undefined,
 	options: UpdateMethodResolutionOptions & {
 		allowPackageManagers: boolean;
-		/** mise tool that owns `ompPath` (see {@link getMiseTool}); mise ownership wins over directory heuristics. */
+		/** The tool mise reports may be the runtime hosting a global package. */
 		miseTool?: string;
 	},
 ): UpdateTarget {
-	if (options.miseTool) return { method: "mise", tool: options.miseTool };
 	let ompIsRegularFile = false;
 	let ompIsSymlink = false;
 	let ompLinkTarget: string | undefined;
@@ -555,36 +549,24 @@ export function resolveUpdateTargetFromPath(
 		ompIsRegularFile,
 		ompLinkTarget,
 	});
-	if (method === "binary") {
-		// A symlinked launcher created by bun/npm is taken over in place on a
-		// binary-only release: routing through the manager is impossible, so the
-		// standalone binary replaces the launcher and keeps the PATH entry live.
-		// Every other symlink — a foreign alias, or an admin symlink into a
-		// shared install — is self-healing: update the real binary it resolves
-		// to and leave the launcher untouched, in every distribution channel.
-		// The old channel gate clobbered these foreign launchers on binary-only
-		// releases (EACCES on a root-owned link dir, or a stale split-brain copy
-		// of the binary shadowing the shared install).
-		const managerLauncher =
-			ompIsSymlink &&
-			!options.allowPackageManagers &&
-			resolveUpdateMethod(ompPath, bunBinDir, {
-				...options,
-				allowPackageManagers: true,
-				bunShimMarker,
-				ompIsRegularFile,
-				ompLinkTarget,
-			}) !== "binary";
-		const binaryPath = ompIsSymlink && !managerLauncher ? (ompRealpath ?? ompPath) : ompPath;
-		return {
-			method,
-			path: binaryPath,
-			replacesSymlink: ompIsSymlink && binaryPath === ompPath,
-			validateExistingTarget: ompIsSymlink && !managerLauncher,
-		};
+	const managerLauncher = method === "bun" || method === "npm";
+	// A global package link belongs to its manager even when mise provides the runtime
+	const packageOwned = managerLauncher && (ompLinkTarget !== undefined || bunShimMarker);
+	if (options.miseTool && !packageOwned) return { method: "mise", tool: options.miseTool };
+	if (method === "brew" || method === "nix") return { method };
+	if (managerLauncher && (options.allowPackageManagers || isWindowsScriptLauncherPath(ompPath))) {
+		return { method, path: ompPath };
 	}
-	if (method === "bun" || method === "npm") return { method, path: ompPath };
-	return { method };
+
+	// Binary-only releases replace manager launchers in place. Foreign symlinks
+	// must keep pointing at the shared binary rather than shadowing it with a copy.
+	const binaryPath = ompIsSymlink && !managerLauncher ? (ompRealpath ?? ompPath) : ompPath;
+	return {
+		method: "binary",
+		path: binaryPath,
+		replacesSymlink: ompIsSymlink && binaryPath === ompPath,
+		validateExistingTarget: ompIsSymlink && !managerLauncher,
+	};
 }
 /**
  * Resolve how the running install should be updated.
@@ -600,22 +582,24 @@ export function resolveUpdateTargetFromPath(
 async function resolveUpdateTarget(options: { allowPackageManagers: boolean }): Promise<UpdateTarget> {
 	const homebrewPrefix = await getHomebrewFormulaPrefix();
 	const ompPath = resolveOmpPath();
+	const shimTarget = ompPath && (await resolveMiseShim(ompPath));
+	const launcher = shimTarget ?? ompPath;
 
 	// Binary-only releases skip package-manager routing, but a symlinked
 	// launcher still needs the manager bin dirs to tell a bun/npm launcher
 	// (taken over in place) from a foreign symlink (resolved to its real
 	// binary). A plain-file install never needs the distinction, so the common
 	// case stays probe-free.
-	const probeManagers = options.allowPackageManagers || (ompPath !== undefined && isSymlinkPath(ompPath));
+	const probeManagers = options.allowPackageManagers || (launcher !== undefined && isSymlinkPath(launcher));
 	const bunBinDir = probeManagers ? await getBunGlobalBinDir() : undefined;
 	const npmBinDir = probeManagers ? await getNpmGlobalBinDir() : undefined;
 
-	if (ompPath) {
-		return resolveUpdateTargetFromPath(ompPath, bunBinDir, {
+	if (launcher) {
+		return resolveUpdateTargetFromPath(launcher, bunBinDir, {
 			allowPackageManagers: options.allowPackageManagers,
 			bunGlobalDir: probeManagers ? process.env.BUN_INSTALL_GLOBAL_DIR : undefined,
 			homebrewPrefix,
-			miseTool: await getMiseTool(ompPath),
+			miseTool: await getMiseTool(launcher, shimTarget !== undefined),
 			npmBinDir,
 		});
 	}
@@ -1079,7 +1063,9 @@ export async function verifyInstalledVersion(expectedVersion: string): Promise<I
 	// shim takeover retires `omp.cmd` for `omp.exe`) since the target was resolved.
 	const ompPath = $which(APP_NAME, { cache: WhichCachePolicy.Fresh }) ?? undefined;
 	if (!ompPath) return { ok: false };
-	const binaryPath = tryRealpath(ompPath) ?? ompPath;
+	const shimTarget = await resolveMiseShim(ompPath);
+	const launcher = shimTarget ?? ompPath;
+	const binaryPath = shimTarget === ompPath ? ompPath : (tryRealpath(launcher) ?? launcher);
 	return await verifyBinaryAtPath(binaryPath, expectedVersion);
 }
 
